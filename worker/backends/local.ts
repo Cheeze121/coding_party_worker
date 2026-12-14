@@ -190,7 +190,7 @@ export const localBackend: JudgeBackend = {
         else if (r.outputOverflow) verdict = "RE";
         else if (r.code !== 0 || r.signal) verdict = "RE";
         else if (r.wallMs > req.timeLimitMs) verdict = "TLE";
-        else if (compareOutput(r.stdout, tc.expected, req.checker)) verdict = "AC";
+        else if (compareOutput(r.stdout, tc.expected, req.checker, tc.input)) verdict = "AC";
         else verdict = "WA";
 
         if (verdict === "AC") passed++;

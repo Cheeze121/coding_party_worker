@@ -1,3 +1,5 @@
+import { isSpecialChecker, runSpecialChecker } from "../checkers.js";
+
 export interface JudgeCaseInput {
   index: number;
   input: string;
@@ -9,7 +11,7 @@ export interface JudgeRequest {
   source: string;
   timeLimitMs: number;
   memoryLimitMb: number;
-  checker: string; // whitespace | exact
+  checker: string; // whitespace | exact | special checker name (worker/checkers.ts)
   cases: JudgeCaseInput[];
 }
 
@@ -48,7 +50,11 @@ export function compareOutput(
   got: string,
   expected: string,
   checker: string,
+  input = "",
 ): boolean {
+  if (isSpecialChecker(checker)) {
+    return runSpecialChecker(checker, input, expected, got);
+  }
   if (checker === "exact") {
     return got.replace(/\r\n/g, "\n") === expected.replace(/\r\n/g, "\n");
   }

@@ -61,7 +61,7 @@ model Problem {
   statementMd   String   @default("")
   timeLimitMs   Int      @default(2000)
   memoryLimitMb Int      @default(256)
-  checker       String   @default("whitespace") // whitespace | exact
+  checker       String   @default("whitespace") // whitespace | exact | special judge name (worker/checkers.ts)
   difficulty    Int? // 1..5 (practice archive)
   tags          String   @default("") // comma-separated (practice archive)
   isPublished   Boolean  @default(true) // false = admin-only (draft, or a hidden contest problem)

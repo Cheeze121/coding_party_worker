@@ -1,3 +1,4 @@
+import { isSpecialChecker, runSpecialChecker } from "../checkers.js";
 import {
   type JudgeBackend,
   type JudgeRequest,
@@ -62,15 +63,19 @@ export const judge0Backend: JudgeBackend = {
   name: "judge0",
   async judge(req: JudgeRequest): Promise<JudgeResult> {
     const language_id = langId(req.language);
-    const cpu_time_limit = Math.max(1, req.timeLimitMs / 1000);
+    // judge0.conf caps the CPU limit at MAX_CPU_TIME_LIMIT=15s
+    const cpu_time_limit = Math.min(15, Math.max(1, req.timeLimitMs / 1000));
     const memory_limit = Math.min(512_000, req.memoryLimitMb * 1024);
+    // With a special checker Judge0 only runs the code (no expected_output, so
+    // a clean run is status 3) and we judge stdout ourselves below.
+    const special = isSpecialChecker(req.checker);
 
     const body = {
       submissions: req.cases.map((tc) => ({
         language_id,
         source_code: b64(req.source),
         stdin: b64(tc.input),
-        expected_output: b64(tc.expected),
+        expected_output: special ? undefined : b64(tc.expected),
         cpu_time_limit,
         wall_time_limit: Math.min(20, cpu_time_limit + 5),
         memory_limit,
@@ -85,7 +90,10 @@ export const judge0Backend: JudgeBackend = {
     if (!createRes.ok) {
       return ie(req, `Judge0 제출 실패 (${createRes.status})`);
     }
-    const created = (await createRes.json()) as { token?: string; error?: string }[];
+    const created = (await createRes.json()) as {
+      token?: string;
+      error?: string;
+    }[];
     const tokens = created.map((c) => c.token).filter(Boolean) as string[];
     if (tokens.length !== req.cases.length) {
       return ie(req, "Judge0 토큰 개수 불일치");
@@ -104,10 +112,14 @@ export const judge0Backend: JudgeBackend = {
         { headers: headers() },
       );
       if (!res.ok) continue;
-      const json = (await res.json()) as { submissions: Record<string, unknown>[] };
+      const json = (await res.json()) as {
+        submissions: Record<string, unknown>[];
+      };
       results = json.submissions;
       const done = results.every((r) => {
-        const sid = Number((r.status_id as number) ?? ((r.status as { id: number })?.id));
+        const sid = Number(
+          (r.status_id as number) ?? (r.status as { id: number })?.id,
+        );
         return sid >= 3;
       });
       if (done) break;
@@ -128,8 +140,20 @@ export const judge0Backend: JudgeBackend = {
       const sid = Number(
         (r.status_id as number) ?? (r.status as { id: number })?.id,
       );
-      const verdict = mapStatus(sid);
-      const timeMs = r.time ? Math.round(parseFloat(r.time as string) * 1000) : null;
+      let verdict = mapStatus(sid);
+      if (special && verdict === "AC") {
+        const tc = req.cases[i];
+        const ok = runSpecialChecker(
+          req.checker,
+          tc.input,
+          tc.expected,
+          unb64(r.stdout as string),
+        );
+        verdict = ok ? "AC" : "WA";
+      }
+      const timeMs = r.time
+        ? Math.round(parseFloat(r.time as string) * 1000)
+        : null;
       const memoryKb = r.memory ? Math.round(Number(r.memory)) : null;
       if (timeMs) maxTime = Math.max(maxTime, timeMs);
       if (memoryKb) maxMem = Math.max(maxMem, memoryKb);

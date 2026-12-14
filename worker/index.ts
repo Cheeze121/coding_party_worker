@@ -4,19 +4,21 @@ import { prisma } from "../src/lib/db";
 import { localBackend } from "./backends/local.js";
 import { judge0Backend } from "./backends/judge0.js";
 import type { JudgeBackend } from "./backends/types.js";
+import { getTestCases } from "./testcase-cache.js";
+import { timeLimitForLanguage } from "../src/lib/constants";
 
 const POLL_MS = Number(process.env.WORKER_POLL_MS ?? "700");
 const BACKEND_NAME = process.env.JUDGE_BACKEND ?? "local";
 const backend: JudgeBackend =
   BACKEND_NAME === "judge0" ? judge0Backend : localBackend;
 
-let running = true;
-
 // Health endpoint so the hosting platform can probe the container.
 createServer((_req, res) => {
   res.writeHead(200, { "Content-Type": "text/plain" });
   res.end("ok");
 }).listen(Number(process.env.PORT ?? "8000"));
+
+let running = true;
 
 async function claimOne() {
   return prisma.$transaction(
@@ -42,16 +44,13 @@ async function claimOne() {
 async function judgeSubmission(submissionId: string) {
   const submission = await prisma.submission.findUnique({
     where: { id: submissionId },
-    include: {
-      problem: {
-        include: { testCases: { orderBy: { index: "asc" } } },
-      },
-    },
+    include: { problem: true },
   });
   if (!submission) return;
 
   const { problem } = submission;
-  if (!problem || problem.testCases.length === 0) {
+  const testCases = problem ? await getTestCases(problem.id) : [];
+  if (!problem || testCases.length === 0) {
     await prisma.submission.update({
       where: { id: submissionId },
       data: {
@@ -67,14 +66,10 @@ async function judgeSubmission(submissionId: string) {
   const result = await backend.judge({
     language: submission.language,
     source: submission.sourceCode,
-    timeLimitMs: problem.timeLimitMs,
+    timeLimitMs: timeLimitForLanguage(submission.language, problem.timeLimitMs),
     memoryLimitMb: problem.memoryLimitMb,
     checker: problem.checker,
-    cases: problem.testCases.map((tc) => ({
-      index: tc.index,
-      input: tc.input,
-      expected: tc.expected,
-    })),
+    cases: testCases,
   });
 
   const score =
