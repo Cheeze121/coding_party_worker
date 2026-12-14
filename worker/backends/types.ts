@@ -13,6 +13,9 @@ export interface JudgeRequest {
   memoryLimitMb: number;
   checker: string; // whitespace | exact | special checker name (worker/checkers.ts)
   cases: JudgeCaseInput[];
+  /** ICPC: stop at the first failing case. IOI needs every case for partial
+   * scores, so it keeps going (see MAX_TLE_CASES in local.ts). */
+  stopOnFirstFail: boolean;
 }
 
 export interface JudgeCaseResult {

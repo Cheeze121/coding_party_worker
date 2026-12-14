@@ -1,5 +1,6 @@
-import { spawn } from "node:child_process";
-import { mkdtemp, writeFile, rm } from "node:fs/promises";
+import { spawn, spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { chown, mkdtemp, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -16,6 +17,46 @@ const PYTHON_BIN =
 const SLACK_MS = Number(process.env.LOCAL_JUDGE_SLACK_MS ?? "2000");
 const MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
 
+// With IOI scoring every case is run, but a too-slow program would then block the
+// queue for (time limit x cases). After this many TLEs the rest count as failed.
+const MAX_TLE_CASES = 5;
+// The JVM itself needs memory on top of the heap the problem allows.
+const JAVA_OVERHEAD_MB = 256;
+
+// When the worker runs as root (the production container), submissions run as
+// this unprivileged user instead, so they can't read the worker's environment
+// (database URL) through /proc. Unset = run as the current user.
+let runUser: { uid: number; gid: number } | null =
+  !IS_WIN && process.getuid?.() === 0 && Number(process.env.JUDGE_UID) > 0
+    ? {
+        uid: Number(process.env.JUDGE_UID),
+        gid: Number(process.env.JUDGE_GID ?? process.env.JUDGE_UID),
+      }
+    : null;
+
+/** Submissions get only these variables, never DATABASE_URL etc. */
+function childEnv(dir: string): NodeJS.ProcessEnv {
+  const env: Record<string, string> = { PYTHONIOENCODING: "utf-8" };
+  const keep = IS_WIN
+    ? ["PATH", "Path", "SystemRoot", "windir", "PATHEXT", "ComSpec", "TEMP", "TMP"]
+    : ["PATH", "LANG", "JAVA_HOME"];
+  for (const k of keep) {
+    const v = process.env[k];
+    if (v !== undefined) env[k] = v;
+  }
+  if (!IS_WIN) {
+    env.HOME = dir;
+    env.TMPDIR = dir;
+  }
+  return env as NodeJS.ProcessEnv;
+}
+
+/** Kill everything the submission user still has running (background forks). */
+function killLeftovers() {
+  if (!runUser) return;
+  spawnSync("sh", ["-c", "kill -9 -1"], { ...runUser, stdio: "ignore" });
+}
+
 interface RunOutcome {
   code: number | null;
   signal: NodeJS.Signals | null;
@@ -24,74 +65,140 @@ interface RunOutcome {
   timedOut: boolean;
   wallMs: number;
   outputOverflow: boolean;
+  memoryExceeded: boolean;
+  memoryKb: number | null; // peak RSS; only measured on Linux
+}
+
+/** Peak resident memory of a live process in KB (Linux only). */
+function peakRssKb(pid: number): number | null {
+  try {
+    const m = /^VmHWM:\s+(\d+) kB/m.exec(
+      readFileSync(`/proc/${pid}/status`, "utf8"),
+    );
+    return m ? Number(m[1]) : null;
+  } catch {
+    return null; // already exited
+  }
 }
 
 function run(
   cmd: string,
   args: string[],
-  opts: { cwd: string; input?: string; timeoutMs: number },
+  opts: {
+    cwd: string;
+    input?: string;
+    timeoutMs: number;
+    memoryLimitMb?: number;
+  },
 ): Promise<RunOutcome> {
   return new Promise((resolve) => {
     const started = Date.now();
     const child = spawn(cmd, args, {
       cwd: opts.cwd,
       windowsHide: true,
+      env: childEnv(opts.cwd),
+      detached: !IS_WIN, // own process group, so forks can be killed too
+      ...(runUser ?? {}),
     });
 
-    let stdout = Buffer.alloc(0);
-    let stderr = Buffer.alloc(0);
+    const out: Buffer[] = [];
+    const err: Buffer[] = [];
+    let outBytes = 0;
+    let errBytes = 0;
     let timedOut = false;
     let outputOverflow = false;
+    let memoryExceeded = false;
+    let memoryKb: number | null = null;
+    let settled = false;
+    let wallMs: number | null = null;
+    let drainTimer: NodeJS.Timeout | undefined;
+
+    const kill = () => {
+      if (!IS_WIN && child.pid) {
+        try {
+          process.kill(-child.pid, "SIGKILL");
+        } catch {
+          /* group already gone */
+        }
+      }
+      child.kill("SIGKILL");
+    };
 
     const timer = setTimeout(() => {
       timedOut = true;
-      child.kill("SIGKILL");
+      kill();
     }, opts.timeoutMs);
 
-    child.stdout.on("data", (d: Buffer) => {
-      if (stdout.length < MAX_OUTPUT_BYTES) stdout = Buffer.concat([stdout, d]);
-      else {
-        outputOverflow = true;
-        child.kill("SIGKILL");
-      }
-    });
-    child.stderr.on("data", (d: Buffer) => {
-      if (stderr.length < 256 * 1024) stderr = Buffer.concat([stderr, d]);
-    });
+    const memTimer =
+      process.platform === "linux" && opts.memoryLimitMb
+        ? setInterval(() => {
+            const kb = child.pid ? peakRssKb(child.pid) : null;
+            if (kb === null) return;
+            memoryKb = Math.max(memoryKb ?? 0, kb);
+            if (kb > opts.memoryLimitMb! * 1024 && !memoryExceeded) {
+              memoryExceeded = true;
+              kill();
+            }
+          }, 10)
+        : undefined;
 
-    child.on("error", () => {
+    const finish = (
+      code: number | null,
+      signal: NodeJS.Signals | null,
+      fallbackErr = "",
+    ) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
-      resolve({
-        code: null,
-        signal: null,
-        stdout: stdout.toString("utf8"),
-        stderr: stderr.toString("utf8") || "process spawn error",
-        timedOut,
-        wallMs: Date.now() - started,
-        outputOverflow,
-      });
-    });
-
-    child.on("close", (code, signal) => {
-      clearTimeout(timer);
+      clearTimeout(drainTimer);
+      clearInterval(memTimer);
       resolve({
         code,
         signal,
-        stdout: stdout.toString("utf8"),
-        stderr: stderr.toString("utf8"),
+        stdout: Buffer.concat(out).toString("utf8"),
+        stderr: Buffer.concat(err).toString("utf8") || fallbackErr,
         timedOut,
-        wallMs: Date.now() - started,
+        wallMs: wallMs ?? Date.now() - started,
         outputOverflow,
+        memoryExceeded,
+        memoryKb,
       });
+    };
+
+    child.stdout.on("data", (d: Buffer) => {
+      if (outBytes < MAX_OUTPUT_BYTES) {
+        out.push(d);
+        outBytes += d.length;
+      } else if (!outputOverflow) {
+        outputOverflow = true;
+        kill();
+      }
+    });
+    child.stderr.on("data", (d: Buffer) => {
+      if (errBytes < 256 * 1024) {
+        err.push(d);
+        errBytes += d.length;
+      }
     });
 
-    if (opts.input !== undefined) {
-      child.stdin.on("error", () => {});
-      child.stdin.write(opts.input);
-      child.stdin.end();
-    } else {
-      child.stdin.end();
-    }
+    child.on("error", () => finish(null, null, "process spawn error"));
+    child.on("close", (code, signal) => finish(code, signal));
+    // "close" waits for every holder of the pipes. A background process the
+    // submission left behind would keep it from ever firing and hang the
+    // worker, so give buffered output a moment to drain and then move on.
+    child.on("exit", (code, signal) => {
+      wallMs = Date.now() - started;
+      clearTimeout(timer);
+      kill();
+      drainTimer = setTimeout(() => {
+        child.stdout.destroy();
+        child.stderr.destroy();
+        finish(code, signal);
+      }, 2000);
+    });
+
+    child.stdin.on("error", () => {});
+    child.stdin.end(opts.input ?? "");
   });
 }
 
@@ -106,6 +213,7 @@ async function prepare(
   dir: string,
   language: string,
   source: string,
+  memoryLimitMb: number,
 ): Promise<Compiled> {
   const bin = IS_WIN ? join(dir, "prog.exe") : join(dir, "prog");
 
@@ -146,7 +254,14 @@ async function prepare(
     return {
       ok: true,
       runCmd: "java",
-      runArgs: ["-XX:+UseSerialGC", "-Xss64m", "-cp", dir, "Main"],
+      runArgs: [
+        "-XX:+UseSerialGC",
+        "-Xss64m",
+        `-Xmx${memoryLimitMb}m`,
+        "-cp",
+        dir,
+        "Main",
+      ],
     };
   }
 
@@ -159,10 +274,18 @@ export const localBackend: JudgeBackend = {
     const dir = await mkdtemp(join(tmpdir(), "ccp-judge-"));
     const cases: JudgeCaseResult[] = [];
     let maxTime = 0;
+    let maxMem = 0;
     let passed = 0;
+    let tleCount = 0;
 
     try {
-      const compiled = await prepare(dir, req.language, req.source);
+      if (runUser) await chown(dir, runUser.uid, runUser.gid);
+      const compiled = await prepare(
+        dir,
+        req.language,
+        req.source,
+        req.memoryLimitMb,
+      );
       if (!compiled.ok) {
         return {
           verdict: "CE",
@@ -182,11 +305,16 @@ export const localBackend: JudgeBackend = {
           cwd: dir,
           input: tc.input,
           timeoutMs,
+          memoryLimitMb:
+            req.memoryLimitMb +
+            (req.language === "java" ? JAVA_OVERHEAD_MB : 0),
         });
+        if (r.memoryKb) maxMem = Math.max(maxMem, r.memoryKb);
         maxTime = Math.max(maxTime, Math.round(r.wallMs));
 
         let verdict: string;
-        if (r.timedOut) verdict = "TLE";
+        if (r.memoryExceeded) verdict = "MLE";
+        else if (r.timedOut) verdict = "TLE";
         else if (r.outputOverflow) verdict = "RE";
         else if (r.code !== 0 || r.signal) verdict = "RE";
         else if (r.wallMs > req.timeLimitMs) verdict = "TLE";
@@ -198,10 +326,12 @@ export const localBackend: JudgeBackend = {
           index: tc.index,
           verdict,
           timeMs: Math.round(r.wallMs),
-          memoryKb: null,
+          memoryKb: r.memoryKb,
         });
 
-        if (verdict !== "AC") break; // stop at first failure (ICPC-style)
+        if (verdict === "TLE") tleCount++;
+        if (verdict !== "AC" && req.stopOnFirstFail) break;
+        if (tleCount >= MAX_TLE_CASES) break;
       }
 
       const failing = cases.find((c) => c.verdict !== "AC");
@@ -211,7 +341,7 @@ export const localBackend: JudgeBackend = {
       return {
         verdict,
         timeMs: maxTime,
-        memoryKb: null,
+        memoryKb: maxMem || null,
         passed,
         total,
         message:
@@ -231,6 +361,7 @@ export const localBackend: JudgeBackend = {
         cases,
       };
     } finally {
+      killLeftovers();
       rm(dir, { recursive: true, force: true }).catch(() => {});
     }
   },
@@ -238,4 +369,33 @@ export const localBackend: JudgeBackend = {
 
 function truncate(s: string, n: number): string {
   return s.length > n ? s.slice(0, n) + "\n... (생략됨)" : s;
+}
+
+/** Judge two tiny programs at startup. If running submissions as the separate
+ * user doesn't work on this host, fall back to the current user: judging with
+ * less isolation beats failing every submission. Reported on the health port. */
+export async function localSelfTest(): Promise<Record<string, unknown>> {
+  const judge = (body: string, memoryLimitMb: number) =>
+    localBackend.judge({
+      language: "cpp",
+      source: `#include <cstdio>\n#include <vector>\nint main(){int a;if(scanf("%d",&a)!=1)return 1;${body}printf("%d\\n",a+1);}`,
+      timeLimitMs: 5000,
+      memoryLimitMb,
+      checker: "whitespace",
+      cases: [{ index: 1, input: "1\n", expected: "2\n" }],
+      stopOnFirstFail: true,
+    });
+
+  let basic = (await judge("", 256)).verdict;
+  let isolated = runUser !== null;
+  if (basic !== "AC" && runUser) {
+    console.error(`[worker] isolated run failed (${basic}); disabling JUDGE_UID`);
+    runUser = null;
+    isolated = false;
+    basic = (await judge("", 256)).verdict;
+  }
+  const memory = (
+    await judge("std::vector<char> v(300000000,1);a+=v[a]-1;", 64)
+  ).verdict;
+  return { basic, isolated, memoryLimit: memory === "MLE" };
 }

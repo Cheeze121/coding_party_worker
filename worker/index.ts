@@ -1,24 +1,27 @@
 import "dotenv/config";
 import { createServer } from "node:http";
 import { prisma } from "../src/lib/db";
-import { localBackend } from "./backends/local.js";
+import { localBackend, localSelfTest } from "./backends/local.js";
 import { judge0Backend } from "./backends/judge0.js";
 import type { JudgeBackend } from "./backends/types.js";
 import { getTestCases } from "./testcase-cache.js";
-import { timeLimitForLanguage } from "../src/lib/constants";
+import { SCORING, timeLimitForLanguage } from "../src/lib/constants";
 
 const POLL_MS = Number(process.env.WORKER_POLL_MS ?? "700");
 const BACKEND_NAME = process.env.JUDGE_BACKEND ?? "local";
 const backend: JudgeBackend =
   BACKEND_NAME === "judge0" ? judge0Backend : localBackend;
 
-// Health endpoint so the hosting platform can probe the container.
-createServer((_req, res) => {
-  res.writeHead(200, { "Content-Type": "text/plain" });
-  res.end("ok");
-}).listen(Number(process.env.PORT ?? "8000"));
-
 let running = true;
+
+// Health endpoint for hosting platforms that probe the container (PORT set).
+let selfTest: Record<string, unknown> | null = null;
+if (process.env.PORT) {
+  createServer((_req, res) => {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ok: true, backend: backend.name, selfTest }));
+  }).listen(Number(process.env.PORT));
+}
 
 async function claimOne() {
   return prisma.$transaction(
@@ -28,11 +31,12 @@ async function claimOne() {
         orderBy: { createdAt: "asc" },
       });
       if (!s) return null;
-      await tx.submission.update({
-        where: { id: s.id },
+      // Conditional, so two workers can't both claim the same submission.
+      const claimed = await tx.submission.updateMany({
+        where: { id: s.id, status: "PENDING" },
         data: { status: "JUDGING" },
       });
-      return s;
+      return claimed.count === 1 ? s : null;
     },
     // Generous timeout: a remote DB over a flaky connection can occasionally
     // take a few seconds per round trip — the default 5s was tight enough to
@@ -44,7 +48,7 @@ async function claimOne() {
 async function judgeSubmission(submissionId: string) {
   const submission = await prisma.submission.findUnique({
     where: { id: submissionId },
-    include: { problem: true },
+    include: { problem: true, contest: { select: { scoringMode: true } } },
   });
   if (!submission) return;
 
@@ -70,12 +74,14 @@ async function judgeSubmission(submissionId: string) {
     memoryLimitMb: problem.memoryLimitMb,
     checker: problem.checker,
     cases: testCases,
+    stopOnFirstFail: submission.contest?.scoringMode !== SCORING.IOI,
   });
 
+  // floor: 100 points only when every case passed
   const score =
-    result.total > 0 ? Math.round((result.passed / result.total) * 100) : 0;
+    result.total > 0 ? Math.floor((result.passed / result.total) * 100) : 0;
 
-  await prisma.$transaction([
+  const save = () => prisma.$transaction([
     prisma.submissionCase.deleteMany({ where: { submissionId } }),
     prisma.submissionCase.createMany({
       data: result.cases.map((c) => ({
@@ -101,6 +107,17 @@ async function judgeSubmission(submissionId: string) {
       },
     }),
   ]);
+  // The verdict is already known: don't turn a DB hiccup into "채점 오류".
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await save();
+      break;
+    } catch (err) {
+      if (attempt >= 4) throw err;
+      console.error(`[worker] saving ${submissionId} failed, retrying`, err);
+      await sleep(1000 * attempt);
+    }
+  }
 
   console.log(
     `[judged] ${submissionId} ${submission.language} -> ${result.verdict} (${result.passed}/${result.total}) ${result.timeMs ?? "?"}ms`,
@@ -111,6 +128,12 @@ async function main() {
   console.log(
     `[worker] backend=${backend.name} poll=${POLL_MS}ms — waiting for submissions...`,
   );
+
+  if (backend === localBackend) {
+    selfTest = await localSelfTest();
+    console.log("[worker] self test", JSON.stringify(selfTest));
+  }
+  void preload();
 
   // Recover submissions abandoned by a previous crashed worker.
   const recovered = await prisma.submission.updateMany({
@@ -151,6 +174,27 @@ async function main() {
         })
         .catch(() => {});
     }
+  }
+}
+
+/** Download the test data of running / upcoming contests ahead of time, so the
+ * first submission to a problem with huge data doesn't hold up the queue. */
+async function preload() {
+  try {
+    const now = Date.now();
+    const problems = await prisma.problem.findMany({
+      where: {
+        contest: {
+          endAt: { gt: new Date(now) },
+          startAt: { lt: new Date(now + 24 * 3600_000) },
+        },
+      },
+      orderBy: { order: "asc" },
+      select: { id: true },
+    });
+    for (const p of problems) await getTestCases(p.id);
+  } catch (err) {
+    console.error("[worker] preload failed (will load on demand)", err);
   }
 }
 

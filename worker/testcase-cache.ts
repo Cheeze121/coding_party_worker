@@ -33,9 +33,19 @@ function drop(problemId: string) {
   totalBytes -= e.bytes;
 }
 
-export async function getTestCases(
-  problemId: string,
-): Promise<JudgeCaseInput[]> {
+// Downloads in progress, so a submission that arrives while its problem is being
+// preloaded waits for that download instead of holding a second copy.
+const inflight = new Map<string, Promise<JudgeCaseInput[]>>();
+
+export function getTestCases(problemId: string): Promise<JudgeCaseInput[]> {
+  const running = inflight.get(problemId);
+  if (running) return running;
+  const p = loadTestCases(problemId).finally(() => inflight.delete(problemId));
+  inflight.set(problemId, p);
+  return p;
+}
+
+async function loadTestCases(problemId: string): Promise<JudgeCaseInput[]> {
   const ids = (
     await prisma.testCase.findMany({
       where: { problemId },
