@@ -1,0 +1,173 @@
+// Christmas Coding Party — Online Judge
+// Postgres (Supabase). Status / verdict / role / mode fields are plain strings —
+// see src/lib/constants.ts.
+//
+//   DATABASE_URL : Supabase "Transaction" pooler URL (port 6543, ?pgbouncer=true)
+//                  — used by the app on Vercel and by the judge worker.
+//   DIRECT_URL   : Supabase "Session"/direct URL (port 5432) — used only by
+//                  `prisma migrate` / `prisma db push`.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+model User {
+  id           String   @id @default(cuid())
+  username     String   @unique
+  nickname     String
+  passwordHash String
+  role         String   @default("USER") // USER | ADMIN
+  createdAt    DateTime @default(now())
+
+  submissions    Submission[]
+  participations Participation[]
+  clarifications Clarification[]
+}
+
+model Contest {
+  id              String   @id @default(cuid())
+  slug            String   @unique
+  title           String
+  description     String   @default("")
+  startAt         DateTime
+  endAt           DateTime
+  freezeMinutes   Int      @default(0) // scoreboard freezes this many minutes before endAt
+  scoringMode     String   @default("ICPC") // ICPC | IOI
+  penaltyPerWrong Int      @default(20) // minutes added per wrong submission (ICPC)
+  isPublic        Boolean  @default(true)
+  createdAt       DateTime @default(now())
+
+  problems       Problem[]
+  participations Participation[]
+  submissions    Submission[]
+  announcements  Announcement[]
+  clarifications Clarification[]
+}
+
+model Problem {
+  id            String   @id @default(cuid())
+  // A problem belongs to a contest (contestId set, order set) OR to the public
+  // practice archive (contestId null, slug set).
+  contestId     String?
+  order         String? // "A", "B", "C", ... (contest problems only)
+  slug          String?  @unique // practice archive URL id (practice problems only)
+  title         String
+  statementMd   String   @default("")
+  timeLimitMs   Int      @default(2000)
+  memoryLimitMb Int      @default(256)
+  checker       String   @default("whitespace") // whitespace | exact
+  difficulty    Int? // 1..5 (practice archive)
+  tags          String   @default("") // comma-separated (practice archive)
+  isPublished   Boolean  @default(true) // false = admin-only (draft, or a hidden contest problem)
+  createdAt     DateTime @default(now())
+
+  contest        Contest?        @relation(fields: [contestId], references: [id], onDelete: Cascade)
+  testCases      TestCase[]
+  submissions    Submission[]
+  clarifications Clarification[]
+
+  @@unique([contestId, order])
+}
+
+model TestCase {
+  id        String  @id @default(cuid())
+  problemId String
+  index     Int
+  input     String
+  expected  String
+  isSample  Boolean @default(false)
+
+  problem Problem @relation(fields: [problemId], references: [id], onDelete: Cascade)
+
+  @@unique([problemId, index])
+}
+
+model Participation {
+  id        String   @id @default(cuid())
+  userId    String
+  contestId String
+  createdAt DateTime @default(now())
+
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  contest Contest @relation(fields: [contestId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, contestId])
+}
+
+model Submission {
+  id         String    @id @default(cuid())
+  userId     String
+  contestId  String? // null = practice archive submission
+  problemId  String
+  language   String // c | cpp | python | java
+  sourceCode String
+  status     String    @default("PENDING") // PENDING | JUDGING | DONE | ERROR
+  verdict    String? // AC | WA | TLE | MLE | RE | CE | IE
+  timeMs     Int?
+  memoryKb   Int?
+  score      Int       @default(0)
+  passed     Int       @default(0)
+  total      Int       @default(0)
+  message    String? // compile error / runtime message (truncated)
+  createdAt  DateTime  @default(now())
+  judgedAt   DateTime?
+
+  // Client-reported integrity telemetry (paste size, tab switches, typing
+  // time) as JSON — see src/lib/integrity.ts. Advisory only: a determined
+  // cheater can forge the client, so treat this as a triage hint for manual
+  // review, never as proof.
+  integrityFlags String?
+
+  user    User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  contest Contest?         @relation(fields: [contestId], references: [id], onDelete: Cascade)
+  problem Problem          @relation(fields: [problemId], references: [id], onDelete: Cascade)
+  cases   SubmissionCase[]
+
+  @@index([contestId, problemId, userId])
+  @@index([status])
+}
+
+model SubmissionCase {
+  id           String @id @default(cuid())
+  submissionId String
+  index        Int
+  verdict      String
+  timeMs       Int?
+  memoryKb     Int?
+
+  submission Submission @relation(fields: [submissionId], references: [id], onDelete: Cascade)
+
+  @@unique([submissionId, index])
+}
+
+model Announcement {
+  id        String   @id @default(cuid())
+  contestId String
+  title     String
+  body      String
+  createdAt DateTime @default(now())
+
+  contest Contest @relation(fields: [contestId], references: [id], onDelete: Cascade)
+}
+
+model Clarification {
+  id         String    @id @default(cuid())
+  contestId  String
+  problemId  String?
+  userId     String
+  question   String
+  answer     String?
+  isPublic   Boolean   @default(false)
+  createdAt  DateTime  @default(now())
+  answeredAt DateTime?
+
+  contest Contest  @relation(fields: [contestId], references: [id], onDelete: Cascade)
+  user    User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  problem Problem? @relation(fields: [problemId], references: [id], onDelete: SetNull)
+}

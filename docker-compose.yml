@@ -1,0 +1,11 @@
+services:
+  worker:
+    build: .
+    restart: always
+    environment:
+      DATABASE_URL: ${DATABASE_URL}
+      DIRECT_URL: ${DIRECT_URL}
+      JUDGE_BACKEND: ${JUDGE_BACKEND:-local}
+      LOCAL_JUDGE_SLACK_MS: ${LOCAL_JUDGE_SLACK_MS:-2000}
+      WORKER_POLL_MS: ${WORKER_POLL_MS:-700}
+      PYTHON_BIN: python3

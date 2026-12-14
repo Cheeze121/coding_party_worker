@@ -1,0 +1,19 @@
+{
+  "name": "coding-party-worker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "worker": "tsx worker/index.ts",
+    "postinstall": "prisma generate"
+  },
+  "engines": { "node": ">=20" },
+  "dependencies": {
+    "@prisma/client": "5.22.0",
+    "dotenv": "^16.4.7",
+    "prisma": "5.22.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2",
+    "@types/node": "^22.10.2"
+  }
+}
