@@ -1,4 +1,5 @@
 import "dotenv/config";
+import { createServer } from "node:http";
 import { prisma } from "../src/lib/db";
 import { localBackend } from "./backends/local.js";
 import { judge0Backend } from "./backends/judge0.js";
@@ -10,6 +11,12 @@ const backend: JudgeBackend =
   BACKEND_NAME === "judge0" ? judge0Backend : localBackend;
 
 let running = true;
+
+// Health endpoint so the hosting platform can probe the container.
+createServer((_req, res) => {
+  res.writeHead(200, { "Content-Type": "text/plain" });
+  res.end("ok");
+}).listen(Number(process.env.PORT ?? "8000"));
 
 async function claimOne() {
   return prisma.$transaction(

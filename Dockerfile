@@ -20,4 +20,5 @@ ENV NODE_ENV=production \
 RUN useradd -m judge && chown -R judge:judge /app
 USER judge
 
+EXPOSE 8000
 CMD ["npx", "tsx", "worker/index.ts"]
