@@ -28,6 +28,8 @@ model User {
   submissions    Submission[]
   participations Participation[]
   clarifications Clarification[]
+  runs           RunRequest[]
+  editLogs       EditLog[]
 }
 
 model Contest {
@@ -71,6 +73,8 @@ model Problem {
   testCases      TestCase[]
   submissions    Submission[]
   clarifications Clarification[]
+  runs           RunRequest[]
+  editLogs       EditLog[]
 
   @@unique([contestId, order])
 }
@@ -170,4 +174,46 @@ model Clarification {
   contest Contest  @relation(fields: [contestId], references: [id], onDelete: Cascade)
   user    User     @relation(fields: [userId], references: [id], onDelete: Cascade)
   problem Problem? @relation(fields: [problemId], references: [id], onDelete: SetNull)
+}
+
+// "실행" button: runs code on the user's own inputs (one compile, up to 10
+// inputs) without scoring it. The worker takes these ahead of submissions and
+// deletes them after a day.
+model RunRequest {
+  id            String    @id @default(cuid())
+  userId        String
+  problemId     String
+  language      String
+  sourceCode    String
+  inputs        String // JSON array of stdin strings
+  status        String    @default("PENDING") // PENDING | RUNNING | DONE
+  verdict       String? // overall: OK | CE | IE | first failing run's verdict
+  compileOutput String? // compiler errors (CE)
+  results       String? // JSON array: { verdict, stdout, stderr, timeMs, memoryKb }
+  createdAt     DateTime  @default(now())
+  finishedAt    DateTime?
+
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  problem Problem @relation(fields: [problemId], references: [id], onDelete: Cascade)
+
+  @@index([status, createdAt])
+  @@index([userId, createdAt])
+}
+
+// Contest editor history, sent in chunks while a participant writes code, so an
+// admin can replay how a submission was written (see src/lib/editlog.ts).
+model EditLog {
+  id        String   @id @default(cuid())
+  userId    String
+  problemId String
+  sessionId String // one per page load
+  seq       Int // chunk number within the session
+  events    String // JSON array of events
+  createdAt DateTime @default(now())
+
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  problem Problem @relation(fields: [problemId], references: [id], onDelete: Cascade)
+
+  @@unique([sessionId, seq])
+  @@index([userId, problemId, createdAt])
 }

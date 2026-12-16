@@ -98,6 +98,11 @@ export function isLanguage(v: unknown): v is Language {
 export const MAX_SOURCE_BYTES = 64 * 1024; // 64 KB
 export const SUBMIT_COOLDOWN_MS = 10_000; // anti double-click / worker protection
 
+// IDE "실행": one compile, then each input in turn.
+export const RUN_MAX_INPUTS = 10;
+export const RUN_MAX_INPUT_BYTES = 64 * 1024; // per input
+export const RUN_COOLDOWN_MS = 1_500;
+
 // Python runs far slower than C/C++, so the judge gives it this multiple of
 // the problem's time limit (applied in worker/index.ts, shown on problem pages).
 export const PYTHON_TIME_MULTIPLIER = 3;

@@ -16,6 +16,32 @@ export interface JudgeRequest {
   /** ICPC: stop at the first failing case. IOI needs every case for partial
    * scores, so it keeps going (see MAX_TLE_CASES in local.ts). */
   stopOnFirstFail: boolean;
+  /** Called after each case, so short "실행" requests can go in between the
+   * cases of a long submission instead of waiting for all of it. */
+  betweenCases?: () => Promise<void>;
+}
+
+/** Unscored runs of the user's code on their own inputs ("실행" button). */
+export interface ExecuteRequest {
+  language: string;
+  source: string;
+  inputs: string[];
+  timeLimitMs: number;
+  memoryLimitMb: number;
+}
+
+export interface ExecuteRunResult {
+  verdict: string; // OK | RE | TLE | MLE
+  stdout: string;
+  stderr: string;
+  timeMs: number | null;
+  memoryKb: number | null;
+}
+
+export interface ExecuteResult {
+  verdict: string; // OK | CE | IE | first failing run's verdict
+  compileOutput: string | null;
+  results: ExecuteRunResult[];
 }
 
 export interface JudgeCaseResult {
@@ -38,6 +64,8 @@ export interface JudgeResult {
 export interface JudgeBackend {
   name: string;
   judge(req: JudgeRequest): Promise<JudgeResult>;
+  /** Not every backend can do unscored runs (Judge0 setup: not wired up). */
+  execute?(req: ExecuteRequest): Promise<ExecuteResult>;
 }
 
 export function normalizeWhitespace(s: string): string {

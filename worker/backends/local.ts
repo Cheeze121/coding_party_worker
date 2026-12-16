@@ -9,6 +9,9 @@ import {
   type JudgeRequest,
   type JudgeResult,
   type JudgeCaseResult,
+  type ExecuteRequest,
+  type ExecuteResult,
+  type ExecuteRunResult,
 } from "./types.js";
 
 const IS_WIN = process.platform === "win32";
@@ -332,6 +335,7 @@ export const localBackend: JudgeBackend = {
         if (verdict === "TLE") tleCount++;
         if (verdict !== "AC" && req.stopOnFirstFail) break;
         if (tleCount >= MAX_TLE_CASES) break;
+        if (req.betweenCases) await req.betweenCases();
       }
 
       const failing = cases.find((c) => c.verdict !== "AC");
@@ -366,6 +370,63 @@ export const localBackend: JudgeBackend = {
     }
   },
 };
+
+// What a run sends back to the browser.
+const RUN_STDOUT_CHARS = 64 * 1024;
+const RUN_STDERR_CHARS = 8 * 1024;
+
+/** Compile once and run the code on each of the user's inputs. */
+async function execute(req: ExecuteRequest): Promise<ExecuteResult> {
+  const dir = await mkdtemp(join(tmpdir(), "ccp-run-"));
+  try {
+    if (runUser) await chown(dir, runUser.uid, runUser.gid);
+    const compiled = await prepare(dir, req.language, req.source, req.memoryLimitMb);
+    if (!compiled.ok) {
+      return {
+        verdict: "CE",
+        compileOutput: truncate(compiled.message ?? "컴파일 에러", RUN_STDERR_CHARS),
+        results: [],
+      };
+    }
+    const results: ExecuteRunResult[] = [];
+    for (const input of req.inputs) {
+      const r = await run(compiled.runCmd, compiled.runArgs, {
+        cwd: dir,
+        input,
+        timeoutMs: req.timeLimitMs + SLACK_MS,
+        memoryLimitMb:
+          req.memoryLimitMb + (req.language === "java" ? JAVA_OVERHEAD_MB : 0),
+      });
+      let verdict = "OK";
+      if (r.memoryExceeded) verdict = "MLE";
+      else if (r.timedOut || r.wallMs > req.timeLimitMs) verdict = "TLE";
+      else if (r.outputOverflow || r.code !== 0 || r.signal) verdict = "RE";
+      let stderr = r.stderr;
+      if (r.outputOverflow) stderr = "출력이 너무 많습니다 (16MB 초과).\n" + stderr;
+      else if (verdict === "RE" && !stderr)
+        stderr = r.signal
+          ? `프로그램이 ${r.signal} 신호로 종료됐습니다.`
+          : `종료 코드 ${r.code}`;
+      results.push({
+        verdict,
+        stdout: truncate(r.stdout, RUN_STDOUT_CHARS),
+        stderr: truncate(stderr, RUN_STDERR_CHARS),
+        timeMs: Math.round(r.wallMs),
+        memoryKb: r.memoryKb,
+      });
+      killLeftovers();
+    }
+    const failing = results.find((x) => x.verdict !== "OK");
+    return { verdict: failing ? failing.verdict : "OK", compileOutput: null, results };
+  } catch (err) {
+    return { verdict: "IE", compileOutput: truncate(String(err), 2000), results: [] };
+  } finally {
+    killLeftovers();
+    rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+localBackend.execute = execute;
 
 function truncate(s: string, n: number): string {
   return s.length > n ? s.slice(0, n) + "\n... (생략됨)" : s;

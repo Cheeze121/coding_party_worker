@@ -45,6 +45,77 @@ async function claimOne() {
   );
 }
 
+// ---- "실행" requests -------------------------------------------------------
+
+// A run nobody is waiting for any more (worker was down, user left).
+const RUN_STALE_MS = 2 * 60_000;
+let runsWaiting = false;
+let processingRuns = false;
+
+async function claimRun() {
+  const r = await prisma.runRequest.findFirst({
+    where: { status: "PENDING" },
+    orderBy: { createdAt: "asc" },
+    include: { problem: { select: { timeLimitMs: true, memoryLimitMb: true } } },
+  });
+  if (!r) return null;
+  const claimed = await prisma.runRequest.updateMany({
+    where: { id: r.id, status: "PENDING" },
+    data: { status: "RUNNING" },
+  });
+  return claimed.count === 1 ? r : null;
+}
+
+/** Run up to `limit` waiting runs. Returns how many were handled. */
+async function processRuns(limit: number): Promise<number> {
+  if (processingRuns) return 0;
+  processingRuns = true;
+  let n = 0;
+  try {
+    while (n < limit) {
+      const r = await claimRun();
+      if (!r) break;
+      n++;
+      let data: { verdict: string; compileOutput: string | null; results: string | null };
+      if (Date.now() - r.createdAt.getTime() > RUN_STALE_MS) {
+        data = { verdict: "IE", compileOutput: "대기 시간이 너무 길어 취소됐습니다. 다시 실행해 주세요.", results: null };
+      } else if (!backend.execute) {
+        data = { verdict: "IE", compileOutput: "이 채점 서버는 실행 기능을 지원하지 않습니다.", results: null };
+      } else {
+        let inputs: string[] = [];
+        try {
+          const parsed = JSON.parse(r.inputs);
+          if (Array.isArray(parsed)) inputs = parsed.map(String).slice(0, 10);
+        } catch {
+          /* empty */
+        }
+        const res = await backend.execute({
+          language: r.language,
+          source: r.sourceCode,
+          inputs: inputs.length ? inputs : [""],
+          timeLimitMs: timeLimitForLanguage(r.language, r.problem.timeLimitMs),
+          memoryLimitMb: r.problem.memoryLimitMb,
+        });
+        data = {
+          verdict: res.verdict,
+          compileOutput: res.compileOutput,
+          results: JSON.stringify(res.results),
+        };
+      }
+      await prisma.runRequest
+        .update({
+          where: { id: r.id },
+          data: { ...data, status: "DONE", finishedAt: new Date() },
+        })
+        .catch((err) => console.error(`[worker] saving run ${r.id} failed`, err));
+      console.log(`[run] ${r.id} ${r.language} -> ${data.verdict}`);
+    }
+  } finally {
+    processingRuns = false;
+  }
+  return n;
+}
+
 async function judgeSubmission(submissionId: string) {
   const submission = await prisma.submission.findUnique({
     where: { id: submissionId },
@@ -67,6 +138,17 @@ async function judgeSubmission(submissionId: string) {
     return;
   }
 
+  // While a long submission is judged, look for runs once a second and slot
+  // them in between its test cases (see betweenCases).
+  const watcher = setInterval(() => {
+    prisma.runRequest
+      .count({ where: { status: "PENDING" } })
+      .then((c) => {
+        if (c > 0) runsWaiting = true;
+      })
+      .catch(() => {});
+  }, 1000);
+
   const result = await backend.judge({
     language: submission.language,
     source: submission.sourceCode,
@@ -75,7 +157,14 @@ async function judgeSubmission(submissionId: string) {
     checker: problem.checker,
     cases: testCases,
     stopOnFirstFail: submission.contest?.scoringMode !== SCORING.IOI,
-  });
+    betweenCases: async () => {
+      if (!runsWaiting) return;
+      runsWaiting = false;
+      await processRuns(3).catch((err) =>
+        console.error("[worker] run error", err),
+      );
+    },
+  }).finally(() => clearInterval(watcher));
 
   // floor: 100 points only when every case passed
   const score =
@@ -142,8 +231,28 @@ async function main() {
   });
   if (recovered.count > 0)
     console.log(`[worker] requeued ${recovered.count} stuck submission(s)`);
+  await prisma.runRequest
+    .updateMany({ where: { status: "RUNNING" }, data: { status: "PENDING" } })
+    .catch((err) => console.error("[worker] run recovery failed", err));
+
+  // Runs are only needed while someone waits for them.
+  const cleanup = () =>
+    prisma.runRequest
+      .deleteMany({ where: { createdAt: { lt: new Date(Date.now() - 24 * 3600_000) } } })
+      .catch((err) => console.error("[worker] run cleanup failed", err));
+  void cleanup();
+  setInterval(cleanup, 3600_000).unref();
 
   while (running) {
+    // Runs first: they're one short execution and a person is waiting. At most
+    // a few per round, so a stream of runs can't starve the submissions.
+    let didRuns = 0;
+    try {
+      didRuns = await processRuns(5);
+    } catch (err) {
+      console.error("[worker] run error", err);
+    }
+
     let claimed;
     try {
       claimed = await claimOne();
@@ -154,7 +263,7 @@ async function main() {
     }
 
     if (!claimed) {
-      await sleep(POLL_MS);
+      if (!didRuns) await sleep(POLL_MS);
       continue;
     }
 
