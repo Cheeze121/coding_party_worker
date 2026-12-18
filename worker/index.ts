@@ -5,6 +5,7 @@ import { localBackend, localSelfTest } from "./backends/local.js";
 import { judge0Backend } from "./backends/judge0.js";
 import type { JudgeBackend } from "./backends/types.js";
 import { getTestCases } from "./testcase-cache.js";
+import { pickNext } from "./queue.js";
 import { SCORING, timeLimitForLanguage } from "../src/lib/constants";
 
 const POLL_MS = Number(process.env.WORKER_POLL_MS ?? "700");
@@ -26,10 +27,21 @@ if (process.env.PORT) {
 async function claimOne() {
   return prisma.$transaction(
     async (tx) => {
-      const s = await tx.submission.findFirst({
+      const waiting = await tx.submission.findMany({
         where: { status: "PENDING" },
         orderBy: { createdAt: "asc" },
+        take: 500,
+        select: {
+          id: true,
+          userId: true,
+          createdAt: true,
+          problem: { select: { timeLimitMs: true } },
+        },
       });
+      const s = pickNext(
+        waiting.map((w) => ({ ...w, timeLimitMs: w.problem.timeLimitMs })),
+        Date.now(),
+      );
       if (!s) return null;
       // Conditional, so two workers can't both claim the same submission.
       const claimed = await tx.submission.updateMany({
